@@ -139,7 +139,7 @@ The stub is designed with security in mind:
 Two recent runtime behaviors are important when reasoning about the current system:
 
 1. **Host aliases**: a configured host can expose multiple friendly names through `aliases`, while still resolving to the same `ssh.host` target.
-2. **Detached remote startup**: setup flows launch the stub in a separate session via Python `setsid` semantics so the process survives bootstrap SSH teardown more reliably on older Linux hosts.
+2. **Detached remote startup**: setup flows launch the stub in a separate session via Python `setsid` semantics so the process survives bootstrap SSH teardown more reliably on older Linux hosts. The launcher resolves one interpreter in order `python3` → `python2` → `python` and feeds it a single terminated heredoc; if no interpreter exists the command exits 127 instead of silently succeeding with an empty script.
 3. **Lease-aware recovery**: persisted bindings can re-resolve their own lease by canonical host name, `ssh.host`, or alias instead of blocking reconnects.
 4. **Verified first launch**: `remote-switch`, `remote-doctor`, and the live harness verify the tunnel and remote health before reporting a connection as ready.
 

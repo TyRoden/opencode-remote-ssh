@@ -525,7 +525,8 @@ export class SSHManager {
 
   private buildRemoteStartCommand(installRoot: string, remotePort: number): string {
     return [
-      "python2 - <<'PY' 2>/dev/null || python - <<'PY'",
+      'PYBIN=$(command -v python3 || command -v python2 || command -v python) || exit 127',
+      '"$PYBIN" - <<\'PY\'',
       "import os",
       "import subprocess",
       "import time",
