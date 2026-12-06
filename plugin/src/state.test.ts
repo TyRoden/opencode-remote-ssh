@@ -1,7 +1,8 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, readdirSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RuntimeState } from "./state.js";
+import { RuntimeState, writeJsonAtomic } from "./state.js";
+import type { AtomicFs } from "./state.js";
 import { ProviderRegistry } from "./provider.js";
 import { LeaseManager } from "./leases.js";
 import { resolveConfig } from "./config.js";
@@ -21,19 +22,15 @@ function binding(overrides: Partial<WorkspaceBinding> = {}): WorkspaceBinding {
   };
 }
 
-function withTempHome<T>(fn: () => T): T {
-  const home = mkdtempSync(join(tmpdir(), "opencode-remote-state-test-"));
-  const prevHome = process.env.HOME;
-  process.env.HOME = home;
+// RuntimeState now takes an explicit state-file path (defaulting to the real HOME location), so tests
+// can point it at a temp file instead of polluting the real state. Returns the path for the callback.
+function withTempState<T>(fn: (statePath: string) => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-remote-state-file-"));
+  const statePath = join(dir, "opencode-remote-state.json");
   try {
-    return fn();
+    return fn(statePath);
   } finally {
-    if (prevHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = prevHome;
-    }
-    rmSync(home, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -44,11 +41,11 @@ function assert(condition: unknown, message: string): asserts condition {
 }
 
 function testRuntimeStatePersistsBindings() {
-  withTempHome(() => {
-    const state = new RuntimeState();
+  withTempState((statePath) => {
+    const state = new RuntimeState(statePath);
     state.set(binding());
 
-    const reloaded = new RuntimeState();
+    const reloaded = new RuntimeState(statePath);
     const got = reloaded.get("ws1");
     assert(got, "expected persisted binding to reload");
     assert(got.localPort === 39300, `expected localPort 39300, got ${got.localPort}`);
@@ -57,23 +54,23 @@ function testRuntimeStatePersistsBindings() {
 }
 
 function testRuntimeStateDeletePersistsRemoval() {
-  withTempHome(() => {
-    const state = new RuntimeState();
+  withTempState((statePath) => {
+    const state = new RuntimeState(statePath);
     state.set(binding());
     state.delete("ws1");
 
-    const reloaded = new RuntimeState();
+    const reloaded = new RuntimeState(statePath);
     assert(!reloaded.get("ws1"), "expected deleted binding to stay deleted after reload");
   });
 }
 
 function testRuntimeStateReplaceUpdatesPersistedBinding() {
-  withTempHome(() => {
-    const state = new RuntimeState();
+  withTempState((statePath) => {
+    const state = new RuntimeState(statePath);
     state.set(binding());
     state.replace(binding({ localPort: 39301, tunnelPID: 12345 }));
 
-    const reloaded = new RuntimeState();
+    const reloaded = new RuntimeState(statePath);
     const got = reloaded.get("ws1");
     assert(got, "expected replaced binding to reload");
     assert(got.localPort === 39301, `expected updated localPort 39301, got ${got.localPort}`);
@@ -82,10 +79,80 @@ function testRuntimeStateReplaceUpdatesPersistedBinding() {
 }
 
 function testRuntimeStateIgnoresMalformedPersistedState() {
-  // RuntimeState captures its state-file path at module evaluation time from the
-  // real process HOME, so exercising malformed persisted state would require a
-  // more invasive test harness. Keep this suite focused on persisted round-trip
-  // behavior under the actual module environment.
+  // With the explicit state-file seam, malformed persisted state is now directly testable: a corrupt
+  // file must not throw and must not surface phantom bindings.
+  withTempState((statePath) => {
+    mkdirSync(join(statePath, ".."), { recursive: true });
+    writeFileSync(statePath, "{ this is not valid json", "utf8");
+    const state = new RuntimeState(statePath);
+    assert(state.list().length === 0, `expected malformed state to load as empty, got ${state.list().length}`);
+  });
+}
+
+function testRuntimeStateIgnoresStaleTempFiles() {
+  // A crashed save can leave a partial `.<pid>.tmp` sibling behind. load() reads only the state file,
+  // so the temp file must be ignored and must not corrupt or shadow the real state.
+  withTempState((statePath) => {
+    const state = new RuntimeState(statePath);
+    state.set(binding());
+    // Simulate a leftover temp file from an interrupted write.
+    writeFileSync(`${statePath}.${process.pid}.tmp`, "{{ truncated", "utf8");
+
+    const reloaded = new RuntimeState(statePath);
+    const got = reloaded.get("ws1");
+    assert(got, "expected the real state file to load despite a stale temp sibling");
+    assert(got.token === "token-123", "expected the real binding, not the temp file's contents");
+  });
+}
+
+function testWriteJsonAtomicProducesOwnerOnlyValidFile() {
+  withTempState((statePath) => {
+    writeJsonAtomic(statePath, JSON.stringify({ ok: true }, null, 2));
+    assert(existsSync(statePath), "expected the atomic write to create the state file");
+    const parsed = JSON.parse(readFileSync(statePath, "utf8"));
+    assert(parsed.ok === true, "expected round-tripped content");
+    const mode = statSync(statePath).mode & 0o777;
+    assert(mode === 0o600, `expected 0600 mode, got ${mode.toString(8)}`);
+    // No temp file may be left behind after a successful atomic write.
+    const leftovers = readdirSync(join(statePath, "..")).filter((name) => name.endsWith(".tmp"));
+    assert(leftovers.length === 0, `expected no leftover .tmp files, found ${leftovers.join(", ")}`);
+  });
+}
+
+function testWriteJsonAtomicCrashLeavesPriorFileIntact() {
+  // The core regression for the audit finding: an interrupted save (here, rename failing after the
+  // temp file was written) must leave the PREVIOUS contents intact rather than truncating the state
+  // file. With the old in-place writeFileSync, a partial write corrupted the file and load() then
+  // swallowed the parse error, wiping every binding.
+  withTempState((statePath) => {
+    writeJsonAtomic(statePath, JSON.stringify({ version: 1 }, null, 2));
+    const prior = readFileSync(statePath, "utf8");
+
+    // Inject a fault: the temp file writes fine, but the rename into place throws (crash mid-save).
+    const realFsImpl = {
+      mkdirSync,
+      writeFileSync,
+      chmodSync,
+      rmSync,
+      renameSync: () => {
+        throw new Error("simulated crash during rename");
+      },
+    } satisfies AtomicFs;
+
+    let threw = false;
+    try {
+      writeJsonAtomic(statePath, JSON.stringify({ version: 2, partial: "trunc" }, null, 2), realFsImpl);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "expected the failing atomic write to propagate the error");
+    const after = readFileSync(statePath, "utf8");
+    assert(after === prior, "expected the prior state file to be untouched after a failed atomic write");
+    assert(JSON.parse(after).version === 1, "expected the prior contents to still be valid JSON");
+    // The failed write must clean up its temp file rather than leave debris.
+    const leftovers = readdirSync(join(statePath, "..")).filter((name) => name.endsWith(".tmp"));
+    assert(leftovers.length === 0, `expected the failed write to clean up its temp file, found ${leftovers.join(", ")}`);
+  });
 }
 
 function testProviderRegistryResolvesBySshHost() {
@@ -151,13 +218,79 @@ function testProviderRegistryAllowsSameWorkspaceToReuseExplicitLease() {
   assert(reusedByAlias.host.name === "prod-web-1", `expected same workspace to reuse explicit lease by alias, got ${reusedByAlias.host.name}`);
 }
 
+// --- leaseMode 'shared' is rejected: it is not implemented and would silently corrupt state ---
+
+function testResolveConfigRejectsSharedLeaseMode() {
+  let threw = false;
+  let message = "";
+  try {
+    resolveConfig({
+      providers: { default: { hosts: [{ name: "h1", ssh: { host: "user@h1", user: "user" } }] } },
+      defaults: { leaseMode: "shared" },
+    });
+  } catch (error) {
+    threw = true;
+    message = error instanceof Error ? error.message : String(error);
+  }
+  assert(threw, "expected resolveConfig to reject leaseMode 'shared'");
+  assert(message.includes("shared"), `expected the error to name 'shared', got: ${message}`);
+  assert(message.includes("exclusive"), `expected the error to point to 'exclusive', got: ${message}`);
+}
+
+function testResolveConfigAcceptsExclusiveLeaseMode() {
+  const providers = { default: { hosts: [{ name: "h1", ssh: { host: "user@h1", user: "user" } }] } };
+  const explicit = resolveConfig({ providers, defaults: { leaseMode: "exclusive" } });
+  assert(explicit.defaults.leaseMode === "exclusive", "expected explicit 'exclusive' to resolve");
+  const omitted = resolveConfig({ providers });
+  assert(omitted.defaults.leaseMode === "exclusive", "expected leaseMode to default to 'exclusive'");
+}
+
+function testLeaseManagerRejectsSharedMode() {
+  const leases = new LeaseManager();
+  let threw = false;
+  let message = "";
+  try {
+    leases.acquire("h1", "ws1", "shared");
+  } catch (error) {
+    threw = true;
+    message = error instanceof Error ? error.message : String(error);
+  }
+  assert(threw, "expected LeaseManager.acquire to reject 'shared' mode (defense in depth)");
+  assert(message.includes("shared"), `expected the error to name 'shared', got: ${message}`);
+  assert(leases.get("h1") === undefined, "expected no lease recorded after rejecting 'shared'");
+}
+
+function testLeaseManagerExclusiveModeStillWorks() {
+  const leases = new LeaseManager();
+  const first = leases.acquire("h1", "ws1", "exclusive");
+  assert(first.workspaceID === "ws1", "expected first exclusive acquire to succeed");
+  let secondThrew = false;
+  try {
+    leases.acquire("h1", "ws2", "exclusive");
+  } catch {
+    secondThrew = true;
+  }
+  assert(secondThrew, "expected a second exclusive acquire on the same host to throw");
+  leases.release("h1", "ws1");
+  assert(leases.get("h1") === undefined, "expected the host to be free after release");
+  const reacquired = leases.acquire("h1", "ws2", "exclusive");
+  assert(reacquired.workspaceID === "ws2", "expected the host to be re-acquirable after release");
+}
+
 function run() {
   testRuntimeStatePersistsBindings();
   testRuntimeStateDeletePersistsRemoval();
   testRuntimeStateReplaceUpdatesPersistedBinding();
   testRuntimeStateIgnoresMalformedPersistedState();
+  testRuntimeStateIgnoresStaleTempFiles();
+  testWriteJsonAtomicProducesOwnerOnlyValidFile();
+  testWriteJsonAtomicCrashLeavesPriorFileIntact();
   testProviderRegistryResolvesBySshHost();
   testProviderRegistryAllowsSameWorkspaceToReuseExplicitLease();
+  testResolveConfigRejectsSharedLeaseMode();
+  testResolveConfigAcceptsExclusiveLeaseMode();
+  testLeaseManagerRejectsSharedMode();
+  testLeaseManagerExclusiveModeStillWorks();
   console.log("state.test.ts: ok");
 }
 

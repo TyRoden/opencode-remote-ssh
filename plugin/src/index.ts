@@ -3,13 +3,25 @@ import { tool } from "@opencode-ai/plugin";
 import { resolveConfig, type ResolvedPluginConfig } from "./config.js";
 import { LeaseManager } from "./leases.js";
 import { ProviderRegistry } from "./provider.js";
-import { SSHManager } from "./ssh.js";
+import { SSHManager, type BootstrapResult } from "./ssh.js";
 import { RuntimeState } from "./state.js";
+import type { PluginConfig, ResolvedHost, WorkspaceBinding } from "./types.js";
+
+/**
+ * Transport operations the binding lifecycle needs from the SSH layer. SSHManager
+ * satisfies this structurally; tests inject a fake to exercise the lifecycle without a
+ * live host. Kept minimal on purpose so the seam cannot drift from the real transport.
+ */
+export interface RemoteTransport {
+  bootstrap(workspaceID: string, selection: ResolvedHost): Promise<BootstrapResult>;
+  ensureRecoveredBinding(binding: WorkspaceBinding, selection: ResolvedHost): Promise<WorkspaceBinding>;
+  closeRecoveredBinding(binding: WorkspaceBinding): Promise<void>;
+}
 
 const leases = new LeaseManager();
 const state = new RuntimeState();
 let config: ResolvedPluginConfig;
-let sshManager: SSHManager;
+let sshManager: RemoteTransport;
 let providers: ProviderRegistry;
 
 function providerRequestForWorkspace(workspace: WorkspaceInfo) {
@@ -32,6 +44,34 @@ function providerRequestForWorkspace(workspace: WorkspaceInfo) {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Strip secrets and internal handles from a binding before it reaches tool output / model
+ * history. The bearer token grants full control of the remote stub, so it must never be
+ * serialized into a tool result. tunnelPID is an internal handle with no user value.
+ */
+function redactBinding(binding: WorkspaceBinding): Omit<WorkspaceBinding, "token" | "tunnelPID"> {
+  const { token: _token, tunnelPID: _tunnelPID, ...safe } = binding;
+  return safe;
+}
+
+/**
+ * Best-effort teardown for a binding whose tunnel was established but whose workspace was
+ * never fully created/persisted. Releases the lease and closes the tunnel so a post-bootstrap
+ * failure cannot orphan the local ssh process or leak the host lease.
+ */
+async function cleanupPartialBinding(binding: WorkspaceBinding): Promise<void> {
+  try {
+    await sshManager.closeRecoveredBinding(binding);
+  } catch {
+    // Teardown is best-effort; never let cleanup mask the original failure.
+  }
+  try {
+    providers.release(binding.host, binding.workspaceID);
+  } catch {
+    // Lease may already be released; ignore.
+  }
 }
 
 async function createRemoteSession(binding: import("./types.js").WorkspaceBinding, title = "Remote Session"): Promise<string> {
@@ -76,9 +116,10 @@ async function createConnectedBinding(providerName: string, host: string | undef
   const workspaceID = `remote-${Date.now()}-${workspaceName.replace(/\s+/g, "-")}`;
   const selection = providers.acquireResolved({ provider: providerName, host }, workspaceID);
 
+  let bootstrap: BootstrapResult | undefined;
   try {
-    const bootstrap = await sshManager.bootstrap(workspaceID, selection);
-    const binding: import("./types.js").WorkspaceBinding = {
+    bootstrap = await sshManager.bootstrap(workspaceID, selection);
+    const binding: WorkspaceBinding = {
       workspaceID,
       provider: selection.provider,
       host: selection.host.name,
@@ -95,19 +136,46 @@ async function createConnectedBinding(providerName: string, host: string | undef
     setBinding(binding);
     return binding;
   } catch (error) {
-    providers.release(selection.host.name, workspaceID);
+    // The tunnel was already established by bootstrap; tear it down and release the lease so a
+    // post-bootstrap failure does not orphan the local ssh process or hold the host hostage.
+    await cleanupPartialBinding({
+      workspaceID,
+      provider: selection.provider,
+      host: selection.host.name,
+      remotePort: bootstrap?.remotePort ?? 0,
+      localPort: bootstrap?.localPort ?? 0,
+      token: bootstrap?.token ?? "",
+      leaseMode: config.defaults.leaseMode,
+      status: "failed",
+      tunnelPID: bootstrap?.tunnelPID,
+    });
     throw error;
   }
 }
 
 async function findReusableBinding(providerName: string, host?: string) {
+  // Validate an explicit host request up front, independent of leases and of any stored binding.
+  // A bad request (unknown provider/host) must fail before we iterate bindings, so it can never
+  // delete or release an unrelated healthy binding — the old code threw inside the loop and its
+  // catch deleted whichever binding it happened to be holding.
+  let targetHostName: string | undefined;
+  if (host) {
+    targetHostName = providers.resolveHost(providerName, host).host.name;
+  }
+
   for (const binding of listBindings()) {
     if (binding.status === "removed" || binding.provider !== providerName) {
       continue;
     }
 
+    // With an explicit host, only bindings on that host are candidates. Bindings on other hosts
+    // are simply not reusable for this request — leave them completely untouched.
+    if (targetHostName && binding.host !== targetHostName) {
+      continue;
+    }
+
     try {
-      const selection = providers.acquireResolved({ provider: providerName, host: host ?? binding.host }, binding.workspaceID);
+      const selection = providers.acquireResolved({ provider: providerName, host: binding.host }, binding.workspaceID);
       if (selection.host.name !== binding.host) {
         providers.release(selection.host.name, binding.workspaceID);
         continue;
@@ -120,6 +188,9 @@ async function findReusableBinding(providerName: string, host?: string) {
       replaceBinding(recovered);
       return recovered;
     } catch {
+      // The host is valid (validated above) and this binding is on it, so an acquire/recover
+      // failure means this binding's own host or lease is genuinely unusable: it is stale. Drop
+      // only this binding. (Bad requests never reach here — they threw before the loop.)
       providers.release(binding.host, binding.workspaceID);
       state.delete(binding.workspaceID);
     }
@@ -256,6 +327,39 @@ void getBinding;
 void setBinding;
 void removeBinding;
 
+/**
+ * Initialize the module-level runtime singletons for unit tests, optionally with an injected
+ * transport and provider registry. Lets tests drive the binding lifecycle (reuse, cleanup,
+ * error isolation, redaction) without a live SSH host. Not part of the plugin's public API.
+ */
+export async function _initRuntimeForTesting(
+  options: PluginConfig,
+  transport?: RemoteTransport,
+  providerRegistry?: ProviderRegistry,
+): Promise<void> {
+  config = resolveConfig(options ?? { providers: {} });
+  sshManager = transport ?? new SSHManager(config);
+  providers = providerRegistry ?? new ProviderRegistry(config, leases);
+  rehydrateLeasesFromState();
+}
+
+/**
+ * Direct handles on the binding-lifecycle functions for unit tests. Exported together so tests
+ * can exercise reuse/cleanup/redaction logic in isolation. Not part of the plugin's public API.
+ */
+export const _lifecycleForTesting = {
+  findReusableBinding,
+  createConnectedBinding,
+  cleanupPartialBinding,
+  redactBinding,
+  ensureBindingReady,
+  removeBinding,
+  listBindings,
+  getBinding,
+  setBinding,
+  deleteBinding,
+};
+
 
 function resolveProvider(workspace: WorkspaceInfo) {
   return providers.acquireResolved(providerRequestForWorkspace(workspace), workspace.id);
@@ -279,8 +383,9 @@ function configureWorkspace(workspace: WorkspaceInfo): WorkspaceInfo {
 async function createWorkspace(workspace: WorkspaceInfo): Promise<void> {
   const selection = providers.acquireResolved(providerRequestForWorkspace(workspace), workspace.id);
 
+  let bootstrap: BootstrapResult | undefined;
   try {
-    const bootstrap = await sshManager.bootstrap(workspace.id, selection);
+    bootstrap = await sshManager.bootstrap(workspace.id, selection);
 
     setBinding({
       workspaceID: workspace.id,
@@ -294,7 +399,17 @@ async function createWorkspace(workspace: WorkspaceInfo): Promise<void> {
       tunnelPID: bootstrap.tunnelPID,
     });
   } catch (error) {
-    providers.release(selection.host.name, workspace.id);
+    await cleanupPartialBinding({
+      workspaceID: workspace.id,
+      provider: selection.provider,
+      host: selection.host.name,
+      remotePort: bootstrap?.remotePort ?? 0,
+      localPort: bootstrap?.localPort ?? 0,
+      token: bootstrap?.token ?? "",
+      leaseMode: config.defaults.leaseMode,
+      status: "failed",
+      tunnelPID: bootstrap?.tunnelPID,
+    });
     throw error;
   }
 }
@@ -365,8 +480,9 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
               host: args.host,
             }, workspaceID);
 
+            let bootstrap: BootstrapResult | undefined;
             try {
-              const bootstrap = await sshManager.bootstrap(workspaceID, selection);
+              bootstrap = await sshManager.bootstrap(workspaceID, selection);
               setBinding({
                 workspaceID,
                 provider: selection.provider,
@@ -379,7 +495,17 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
                 tunnelPID: bootstrap.tunnelPID,
               });
             } catch (error) {
-              providers.release(selection.host.name, workspaceID);
+              await cleanupPartialBinding({
+                workspaceID,
+                provider: selection.provider,
+                host: selection.host.name,
+                remotePort: bootstrap?.remotePort ?? 0,
+                localPort: bootstrap?.localPort ?? 0,
+                token: bootstrap?.token ?? "",
+                leaseMode: config.defaults.leaseMode,
+                status: "failed",
+                tunnelPID: bootstrap?.tunnelPID,
+              });
               throw error;
             }
 
@@ -414,7 +540,6 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
               success: true,
               type: "remote",
               url: `http://127.0.0.1:${binding.localPort}`,
-              headers: { Authorization: `Bearer ${binding.token}` },
               workspaceID: binding.workspaceID,
               sessionID: binding.sessionID,
               provider: binding.provider,
@@ -434,10 +559,19 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
           const bindings = [];
           for (const binding of listBindings()) {
             try {
-              bindings.push(await ensureBindingReady(binding));
+              bindings.push(redactBinding(await ensureBindingReady(binding)));
             } catch (error) {
-              state.delete(binding.workspaceID);
+              // A binding that cannot be recovered is dropped, but its tunnel must be torn down
+              // too — otherwise the local ssh process (recorded only in the deleted binding) is
+              // orphaned. Teardown failures are reported, never thrown: one bad binding must not
+              // abort the status of the rest.
+              try {
+                await sshManager.closeRecoveredBinding(binding);
+              } catch {
+                // Best-effort; the binding is being dropped regardless.
+              }
               providers.release(binding.host, binding.workspaceID);
+              state.delete(binding.workspaceID);
               bindings.push({
                 workspaceID: binding.workspaceID,
                 provider: binding.provider,
@@ -463,12 +597,26 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
           }
 
           const removed = [];
+          const failures = [];
           for (const binding of bindings) {
-            await removeBinding(binding);
-            removed.push(binding.workspaceID);
+            try {
+              await removeBinding(binding);
+              removed.push(binding.workspaceID);
+            } catch (error) {
+              // Isolate per binding: report this failure and keep disconnecting the rest, rather
+              // than aborting the whole operation on the first unteardownable binding.
+              failures.push({ workspaceID: binding.workspaceID, error: errorMessage(error) });
+            }
           }
 
-          return JSON.stringify({ success: true, removed, message: "Disconnected remote workspace connection(s)." });
+          return JSON.stringify({
+            success: failures.length === 0,
+            removed,
+            ...(failures.length > 0 ? { failures } : {}),
+            message: failures.length === 0
+              ? "Disconnected remote workspace connection(s)."
+              : `Disconnected ${removed.length} connection(s); ${failures.length} failed.`,
+          });
         },
       }),
       "remote-doctor": tool({
@@ -523,7 +671,19 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
         async execute() {
           const recovered = [];
           for (const binding of listBindings()) {
-            recovered.push(await ensureBindingReady(binding));
+            try {
+              recovered.push(redactBinding(await ensureBindingReady(binding)));
+            } catch (error) {
+              // Isolate per binding: a single unrecoverable workspace must not throw the whole
+              // list tool. Report it inline and continue.
+              recovered.push({
+                workspaceID: binding.workspaceID,
+                provider: binding.provider,
+                host: binding.host,
+                status: "failed",
+                error: errorMessage(error),
+              });
+            }
           }
           return JSON.stringify({ workspaces: recovered });
         },
@@ -539,8 +699,12 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
             return JSON.stringify({ success: false, error: "Workspace not found" });
           }
 
-          await removeBinding(binding);
-          return JSON.stringify({ success: true, message: `Workspace ${args.workspaceID} removed` });
+          try {
+            await removeBinding(binding);
+            return JSON.stringify({ success: true, message: `Workspace ${args.workspaceID} removed` });
+          } catch (error) {
+            return JSON.stringify({ success: false, error: errorMessage(error) });
+          }
         },
       }),
     },
@@ -548,3 +712,13 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
 }
 
 export type { PluginConfig } from "./types.js";
+
+// Reuse the tested transport/lifecycle without registering the removed V1
+// workspace-adaptor interface. V2 integrates at the tool/session boundary.
+export async function initializeRemoteRuntime(options: Record<string, unknown>) {
+  return OpencodeRemotePlugin({ experimental_workspace: { register() {} } } as unknown as PluginInput, options);
+}
+
+export async function readyRemoteBinding(workspaceID: string) {
+  return getReadyBinding(workspaceID);
+}

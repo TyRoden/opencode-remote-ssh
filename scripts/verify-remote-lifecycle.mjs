@@ -93,27 +93,33 @@ async function main() {
   const providers = new ProviderRegistry(config, leases);
   const ssh = new SSHManager(config);
   const workspaceID = `harness-${Date.now()}-${args.host.replace(/\s+/g, "-")}`;
-  const selection = providers.acquireResolved({ provider, host: args.host }, workspaceID);
-  const bootstrap = await ssh.bootstrap(workspaceID, selection);
-  const binding = {
-    workspaceID,
-    provider: selection.provider,
-    host: selection.host.name,
-    remotePort: bootstrap.remotePort,
-    localPort: bootstrap.localPort,
-    token: bootstrap.token,
-    leaseMode: config.defaults.leaseMode,
-    status: "ready",
-    tunnelPID: bootstrap.tunnelPID,
-  };
-
-  const baseURL = `http://127.0.0.1:${binding.localPort}`;
-  const headers = { Authorization: `Bearer ${binding.token}` };
-  const jsonHeaders = { ...headers, "Content-Type": "application/json" };
   const sessionID = `sess_${Date.now()}`;
-  let cleanupError;
+
+  // Acquire + bootstrap run INSIDE the try so a mid-bootstrap failure still reaches the finally:
+  // the lease is released and any established tunnel is torn down. bootstrap() closes its own
+  // tunnel if the stub never becomes healthy, so a bootstrap throw would otherwise leak only the
+  // lease — which this structure now always releases.
+  let selection;
+  let binding;
 
   try {
+    selection = providers.acquireResolved({ provider, host: args.host }, workspaceID);
+    const bootstrap = await ssh.bootstrap(workspaceID, selection);
+    binding = {
+      workspaceID,
+      provider: selection.provider,
+      host: selection.host.name,
+      remotePort: bootstrap.remotePort,
+      localPort: bootstrap.localPort,
+      token: bootstrap.token,
+      leaseMode: config.defaults.leaseMode,
+      status: "ready",
+      tunnelPID: bootstrap.tunnelPID,
+    };
+
+    const baseURL = `http://127.0.0.1:${binding.localPort}`;
+    const headers = { Authorization: `Bearer ${binding.token}` };
+    const jsonHeaders = { ...headers, "Content-Type": "application/json" };
     const health = await assertOk("health", `${baseURL}/global/health`, { headers });
     await assertOk("workspace create", `${baseURL}/experimental/workspace`, {
       method: "POST",
@@ -172,16 +178,39 @@ async function main() {
       shell: shellVerified,
     }, null, 2));
   } finally {
-    try {
-      await fetch(`${baseURL}/session/${sessionID}`, { method: "DELETE", headers });
-      await fetch(`${baseURL}/experimental/workspace/${workspaceID}`, { method: "DELETE", headers });
-      await ssh.teardown(binding);
-      leases.release(selection.host.name, workspaceID);
-    } catch (error) {
-      cleanupError = error;
+    // Tear down in reverse order of acquisition. Each step is independent so one failure does not
+    // skip the rest — the lease must be released even if remote cleanup or tunnel teardown fails.
+    const cleanupErrors = [];
+    if (binding) {
+      const baseURL = `http://127.0.0.1:${binding.localPort}`;
+      const headers = { Authorization: `Bearer ${binding.token}` };
+      try {
+        await fetch(`${baseURL}/session/${sessionID}`, { method: "DELETE", headers });
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      try {
+        await fetch(`${baseURL}/experimental/workspace/${workspaceID}`, { method: "DELETE", headers });
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      try {
+        await ssh.teardown(binding);
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
     }
-    if (cleanupError) {
-      console.error(`Cleanup warning: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+    if (selection) {
+      try {
+        leases.release(selection.host.name, workspaceID);
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      console.error(
+        `Cleanup warning: ${cleanupErrors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`,
+      );
     }
   }
 }

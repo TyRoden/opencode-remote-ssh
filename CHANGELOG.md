@@ -4,6 +4,33 @@ All notable changes to opencode-remote-ssh will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- Closed an approval-pattern bypass in the remote stub: command working directories are now canonicalized (cleaned and symlink-resolved) before approval matching, so a one-shot approval for a directory can no longer be escaped with `..` segments or symlinks.
+- Rejected path-traversal in remote stub workspace/session identifiers; IDs containing path separators or `..` are refused instead of writing or deleting files outside the stub state directory.
+- The remote stub now creates its token, state, approval, and log files owner-only (`0600`/`0700`) instead of world-readable.
+
+### Fixed
+
+- Remote reconnect no longer hangs for hours when the remote stub is down. Tunnel establishment is now judged by the local forwarded listener being up (and the SSH child alive) rather than an end-to-end health probe, so a dead stub fails fast with a truthful error instead of scanning the entire local port range.
+- `remote-switch` and `remote-doctor` no longer delete healthy, unrelated bindings when the requested host is invalid or leased; a bad request now fails before any stored binding is touched.
+- Failed connections now tear down the partial tunnel and release the lease on every failure path, so the remote stub/tunnel is no longer orphaned when setup fails after bootstrap.
+- Multi-binding tools (`remote-disconnect`, `remote-workspace-remove`, `remote-workspace-list`, `remote-status`) now isolate errors per binding, so one unteardownable binding no longer aborts the rest.
+- Bearer tokens are redacted from all V1 tool output; the token can no longer land in model history via `remote-switch`, `remote-status`, or `remote-workspace-list`.
+- `setup-host.sh` no longer reports false success when the fallback Python interpreter receives an empty stub-launch script; it now fails loudly.
+- `opencode-remote-cli.sh init` no longer truncates the user's OpenCode config to an empty file while reporting success.
+- Old remote stub processes are now terminated by their recorded PID (cmdline-verified) instead of a blanket `pkill`, so sibling workspaces on the same host are no longer killed.
+- The plugin state file is written atomically (temp file + rename), so a crash mid-write can no longer wipe all bindings and leases.
+
+### Changed
+
+- `defaults.leaseMode: "shared"` is now rejected at startup with a clear error. Shared host leases are not implemented (the lease store tracks one holder per host), so this prevents a silent-corruption failure mode; `exclusive` (one workspace per host) remains the only supported mode.
+- Reconciled plugin packaging entry points and corrected architecture documentation claims to match implemented behavior.
+
+### Added
+
+- Consolidated test entry point `npm run test:all`, plus new regression suites covering the fixes above (stub security, SSH tunnel lifecycle, binding lifecycle, V2 routing/permissions, CLI config mutation, and the setup-host launcher).
+
 ## [1.1.5] - 2026-09-14
 
 ### Added

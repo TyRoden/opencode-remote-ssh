@@ -89,6 +89,34 @@ export class ProviderRegistry {
     return this.resolveWithLease(request, workspaceID).selection;
   }
 
+  /**
+   * Resolve a host reference (name, ssh.host, or alias) to its canonical config entry WITHOUT
+   * consulting leases. Used to validate an explicit-host request independently of lease state,
+   * so a bad request fails before any stored binding is considered. Throws if the provider or
+   * host does not exist.
+   */
+  resolveHost(provider: string, host: string): ResolvedHost {
+    const providerConfig = this.config.providers[provider];
+    if (!providerConfig) {
+      throw new Error(`Unknown provider '${provider}'`);
+    }
+
+    const candidates = providerConfig.hosts.filter(
+      (item) => item.name === host || item.ssh.host === host || item.aliases?.includes(host) === true,
+    );
+    if (candidates.length === 0) {
+      throw new Error(`Host '${host}' not found in provider '${provider}'`);
+    }
+
+    const candidate = candidates[0];
+    return this.toResolved(
+      provider,
+      candidate.labels ?? [],
+      candidate,
+      providerConfig.strategy ?? this.config.defaults.selectionStrategy,
+    );
+  }
+
   release(host: string, workspaceID: string): void {
     this.leases.release(host, workspaceID);
   }

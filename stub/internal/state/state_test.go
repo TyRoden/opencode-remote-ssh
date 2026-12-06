@@ -221,3 +221,129 @@ func TestPermissions_PendingOnlyInList(t *testing.T) {
 		t.Fatalf("expected only the pending permission to be listed, got %d entries", len(list))
 	}
 }
+
+// --- approval path canonicalization / traversal & symlink hardening (Phase 1a) ---
+
+// TestMatchPattern_RejectsTraversal replays the exact bypass found in the audit:
+// a ".."-laden path string-prefix-matched an approved prefix and escaped the tree.
+func TestMatchPattern_RejectsTraversal(t *testing.T) {
+	cases := []struct{ pattern, path string }{
+		{"/srv/app/**", "/srv/app/../../etc"},
+		{"/srv/app/**", "/srv/app/../app2"},
+		{"/home/user/proj/**", "/home/user/proj/../../../../etc"},
+	}
+	for _, c := range cases {
+		if matchPattern(c.pattern, c.path) {
+			t.Errorf("matchPattern(%q, %q) must reject traversal, got match", c.pattern, c.path)
+		}
+	}
+}
+
+// TestCheckApproval_TraversalBlocked uses real directories so canonicalization is
+// exercised: an approval for <tmp>/app must not reach a sibling via "..".
+func TestCheckApproval_TraversalBlocked(t *testing.T) {
+	s := newTestState(t)
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	if err := os.MkdirAll(app, 0700); err != nil {
+		t.Fatalf("mkdir app: %v", err)
+	}
+	if err := s.CreateApproval(approval("apr1", "ws1", app+"/**", "always")); err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+
+	// Raw, uncleaned traversal (note: string concat, not filepath.Join, so the ".."
+	// survives to the check) must be refused by the traversal guard.
+	traversal := app + "/../app-secret"
+	if a := s.CheckApproval("ws1", traversal); a != nil {
+		t.Fatalf("approval for %q must not cover traversal path %q", app, traversal)
+	}
+	// A legitimate descendant still matches.
+	if a := s.CheckApproval("ws1", filepath.Join(app, "logs")); a == nil {
+		t.Fatal("legitimate descendant of an approved dir must still match")
+	}
+}
+
+// TestCheckApproval_SymlinkEscapeBlocked plants a symlink inside an approved tree
+// pointing outside it; the approval must not cover the link target.
+func TestCheckApproval_SymlinkEscapeBlocked(t *testing.T) {
+	s := newTestState(t)
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	outside := filepath.Join(root, "outside")
+	for _, d := range []string{app, outside} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	link := filepath.Join(app, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := s.CreateApproval(approval("apr1", "ws1", app+"/**", "always")); err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+
+	if a := s.CheckApproval("ws1", link); a != nil {
+		t.Fatalf("approval for %q must not cover symlink target %q", app, outside)
+	}
+}
+
+// TestConsumeApproval_TraversalBlocked covers the shell's actual check path.
+func TestConsumeApproval_TraversalBlocked(t *testing.T) {
+	s := newTestState(t)
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	if err := os.MkdirAll(app, 0700); err != nil {
+		t.Fatalf("mkdir app: %v", err)
+	}
+	if err := s.CreateApproval(approval("apr1", "ws1", app+"/**", "once")); err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+
+	traversal := app + "/../elsewhere"
+	if a := s.ConsumeApproval("ws1", traversal); a != nil {
+		t.Fatalf("consume must reject traversal path %q", traversal)
+	}
+	// The 'once' approval must NOT have been consumed by the rejected attempt.
+	if a := s.ConsumeApproval("ws1", app); a == nil {
+		t.Fatal("rejected traversal attempt must not consume the 'once' approval")
+	}
+}
+
+// --- sensitive file modes (Phase 1c) ---
+
+func TestState_SensitiveFilesAreOwnerOnly(t *testing.T) {
+	root := t.TempDir()
+	s := New(root)
+	if err := s.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := s.CreateWorkspace(&Workspace{ID: "ws1", Type: "ssh-provider", Name: "w"}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if err := s.CreateSession(&Session{ID: "sess1", WorkspaceID: "ws1", Directory: "/tmp"}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := s.CreateApproval(approval("apr1", "ws1", "/srv/app/**", "always")); err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+
+	// The security property is that no group/other bit is set, independent of umask.
+	assertNoGroupOther := func(path string) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if perm := info.Mode().Perm(); perm&0o077 != 0 {
+			t.Errorf("%s has group/other permissions: %o", path, perm)
+		}
+	}
+	assertNoGroupOther(filepath.Join(root, "workspaces"))
+	assertNoGroupOther(filepath.Join(root, "workspaces", "ws1", "workspace.json"))
+	assertNoGroupOther(filepath.Join(root, "sessions"))
+	assertNoGroupOther(filepath.Join(root, "sessions", "sess1.json"))
+	assertNoGroupOther(filepath.Join(root, "approvals"))
+	assertNoGroupOther(filepath.Join(root, "approvals", "apr1.json"))
+}

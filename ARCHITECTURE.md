@@ -131,23 +131,28 @@ The stub is designed with security in mind:
 - **Localhost only**: Binds to `127.0.0.1` - only accessible via the SSH tunnel
 - **Token auth**: Every request must include a valid bearer token
 - **Default deny**: All file access is blocked until explicitly approved
-- **Symlink blocking**: Prevents escaping to arbitrary paths
+- **Path canonicalization**: approval matching cleans paths, resolves symlinks, and rejects `..`
+  traversal, so an approval granted for one location can never be replayed against a different
+  location reached via `..` or a symlink
+- **Owner-only state**: token, state, approval, and log files are created `0600` (dirs `0700`)
 - **Approval persistence**: "Always" approvals are saved but workspace-specific
 
 ## Recent Behavior Changes
 
-Two recent runtime behaviors are important when reasoning about the current system:
+The following runtime behaviors are important when reasoning about the current system:
 
 1. **Host aliases**: a configured host can expose multiple friendly names through `aliases`, while still resolving to the same `ssh.host` target.
 2. **Detached remote startup**: setup flows launch the stub in a separate session via Python `setsid` semantics so the process survives bootstrap SSH teardown more reliably on older Linux hosts. The launcher resolves one interpreter in order `python3` → `python2` → `python` and feeds it a single terminated heredoc; if no interpreter exists the command exits 127 instead of silently succeeding with an empty script.
 3. **Lease-aware recovery**: persisted bindings can re-resolve their own lease by canonical host name, `ssh.host`, or alias instead of blocking reconnects.
 4. **Verified first launch**: `remote-switch`, `remote-doctor`, and the live harness verify the tunnel and remote health before reporting a connection as ready.
+5. **Exclusive-only leases**: host leases are `exclusive` — one workspace per host at a time. The `shared` lease mode is **not implemented**: the lease store tracks a single holder per host, so a second `shared` acquire would silently overwrite the first and its release would become a no-op. Configuring `defaults.leaseMode: "shared"` is therefore rejected at startup with a clear error (and trapped again in the lease manager) instead of failing silently.
 
 ## Why This Architecture?
 
 We chose this approach because:
 
 1. **No remote dependencies**: The stub is a single static binary - no Go installation needed on the remote
-2. **Permission alignment**: Uses OpenCode's permission system instead of a custom one
+2. **Permission alignment**: the stub mirrors OpenCode's approval model (workspace-scoped path approvals
+   with once/always modes) so remote sessions get permission behavior consistent with local OpenCode
 3. **Provider-based**: Supports managing multiple hosts with labels
 4. **SSH-based**: Leverages existing SSH infrastructure for transport and authentication

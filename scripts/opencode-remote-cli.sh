@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -e
+# Surface failures inside pipelines (e.g. `python3 ... | write_config`): without this, a failing
+# python step is masked by write_config's success and the script reports false success.
+set -o pipefail
 
 DEFAULT_CONFIG_FILE="${HOME}/.config/opencode/opencode.json"
 CONFIG_FILE="${CONFIG_FILE:-$DEFAULT_CONFIG_FILE}"
@@ -36,7 +39,8 @@ read_config() {
 
 backup_config() {
     if [ -f "$CONFIG_FILE" ]; then
-        local backup="${CONFIG_FILE}.backup.$(date +%Y%m%d_%H%M%S)"
+        local backup
+        backup="${CONFIG_FILE}.backup.$(date +%Y%m%d_%H%M%S)"
         cp "$CONFIG_FILE" "$backup"
         echo "Backed up config to: $backup"
     fi
@@ -47,6 +51,13 @@ write_config() {
     local tmp
     tmp=$(mktemp)
     cat > "$tmp"
+    # Refuse to overwrite the config with empty output. If an upstream python step failed it
+    # produces no stdout; writing that through would silently truncate the user's config.
+    if [ ! -s "$tmp" ]; then
+        echo "ERROR: refusing to write an empty config; the transform produced no output." >&2
+        rm -f "$tmp"
+        return 1
+    fi
     mv "$tmp" "$CONFIG_FILE"
 }
 
@@ -115,23 +126,32 @@ PY
 }
 
 init_plugin() {
-    local config="$1"
-    local plugin_config='{"providers":{}}'
-
-    echo "$config" | python3 - <<'PY' | write_config
+    # Read the config from CONFIG_FILE like the other helpers. The old version piped the config
+    # into `python3 -` while also using a heredoc for the script; the heredoc overrides the pipe,
+    # so json.load(sys.stdin) received empty input and raised, write_config then truncated the
+    # config to an empty file, and the script still printed "Plugin initialized" (false success +
+    # data loss). Reading from CONFIG_FILE removes the stdin conflict entirely.
+    python3 - <<'PY' | write_config
 import json
-import sys
+import os
 
-plugin_name = __import__("os").environ["PLUGIN_NAME"]
-data = json.load(sys.stdin)
+config_file = os.path.expanduser(os.environ["CONFIG_FILE"])
+plugin_name = os.environ["PLUGIN_NAME"]
+
+with open(config_file) as f:
+    data = json.load(f)
+
 plugins = data.setdefault("plugin", [])
 
+found = False
 for entry in plugins:
     if isinstance(entry, list) and entry and entry[0] == plugin_name:
-        print(json.dumps(data, indent=2))
-        raise SystemExit
+        found = True
+        break
 
-plugins.append([plugin_name, {"providers": {}}])
+if not found:
+    plugins.append([plugin_name, {"providers": {}}])
+
 print(json.dumps(data, indent=2))
 PY
     echo "Plugin initialized"
@@ -148,7 +168,7 @@ cmd_add() {
     local identity="${5:-}"
 
     if ! has_plugin; then
-        init_plugin "$(read_config)"
+        init_plugin
     fi
 
     python3 - <<'PY' | write_config
@@ -284,7 +304,7 @@ cmd_init() {
         echo "Plugin already initialized"
         return
     fi
-    init_plugin "$(read_config)"
+    init_plugin
 }
 
 if [ $# -lt 1 ]; then

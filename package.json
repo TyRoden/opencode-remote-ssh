@@ -1,0 +1,9 @@
+{
+  "name": "opencode-remote",
+  "private": true,
+  "description": "Repository-level task runner for opencode-remote (Go stub + TypeScript plugin + shell scripts). The plugin itself lives in plugin/ and the Go stub in stub/; this file only wires cross-cutting tasks.",
+  "scripts": {
+    "test:all": "bash scripts/test-all.sh",
+    "test": "bash scripts/test-all.sh"
+  }
+}

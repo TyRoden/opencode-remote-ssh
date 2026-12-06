@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, renameSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { WorkspaceBinding } from "./types.js";
@@ -11,10 +11,50 @@ const STATE_FILE = (() => {
   return join(tmpdir(), "opencode-remote-state.json");
 })();
 
+/** The subset of `node:fs` used by the atomic writer, so tests can inject faults. */
+export interface AtomicFs {
+  mkdirSync: typeof mkdirSync;
+  writeFileSync: typeof writeFileSync;
+  chmodSync: typeof chmodSync;
+  renameSync: typeof renameSync;
+  rmSync: typeof rmSync;
+}
+
+const realFs: AtomicFs = { mkdirSync, writeFileSync, chmodSync, renameSync, rmSync };
+
+/**
+ * Write `data` to `filePath` atomically: serialize to a sibling temp file, then rename it into place.
+ * `rename` is atomic within a filesystem, so a crash mid-write leaves either the previous contents or
+ * the new contents intact — never a truncated file. The old in-place `writeFileSync` could be interrupted
+ * halfway, and because `load()` swallows parse errors, one crash wiped every binding and lease. Exported
+ * (with an injectable fs) so the crash-resistance is covered by a regression test.
+ */
+export function writeJsonAtomic(filePath: string, data: string, fsImpl: AtomicFs = realFs): void {
+  const dir = dirname(filePath);
+  fsImpl.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  try {
+    fsImpl.writeFileSync(tmp, data, { mode: 0o600 });
+    fsImpl.chmodSync(tmp, 0o600);
+    fsImpl.renameSync(tmp, filePath);
+  } catch (error) {
+    // Best-effort cleanup of the temp file; rethrow the original failure so callers know the write
+    // did not land.
+    try {
+      fsImpl.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw error;
+  }
+}
+
 export class RuntimeState {
   private readonly bindings = new Map<string, WorkspaceBinding>();
+  private readonly stateFile: string;
 
-  constructor() {
+  constructor(stateFile: string = STATE_FILE) {
+    this.stateFile = stateFile;
     this.load();
   }
 
@@ -42,12 +82,12 @@ export class RuntimeState {
   }
 
   private load(): void {
-    if (!existsSync(STATE_FILE)) {
+    if (!existsSync(this.stateFile)) {
       return;
     }
 
     try {
-      const raw = readFileSync(STATE_FILE, "utf8");
+      const raw = readFileSync(this.stateFile, "utf8");
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) {
         return;
@@ -68,9 +108,6 @@ export class RuntimeState {
   }
 
   private save(): void {
-    const dir = dirname(STATE_FILE);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(STATE_FILE, JSON.stringify(Array.from(this.bindings.values()), null, 2), { mode: 0o600 });
-    chmodSync(STATE_FILE, 0o600);
+    writeJsonAtomic(this.stateFile, JSON.stringify(Array.from(this.bindings.values()), null, 2));
   }
 }

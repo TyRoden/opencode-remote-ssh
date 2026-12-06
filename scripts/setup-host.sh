@@ -27,6 +27,8 @@ USER="$2"
 PORT="${3:-22}"
 IDENTITY="${4:-}"
 IDENTITY_EXPANDED=""
+# Ensure ~/.ssh exists so accept-new can persist host keys to the real known_hosts.
+mkdir -p "$HOME/.ssh" 2>/dev/null || true
 CONTROL_SOCKET="/tmp/ssh-control-$HOST-$USER"
 SSH_OPTS="-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=$CONTROL_SOCKET -o ControlPersist=300 -p $PORT"
 SCP_OPTS="-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=$CONTROL_SOCKET -o ControlPersist=300 -P $PORT"
@@ -62,9 +64,9 @@ fi
 
 test_connection() {
     if [ -f "$IDENTITY_EXPANDED" ]; then
-        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -i "$IDENTITY_EXPANDED" -p "$PORT" "$USER@$HOST" "echo ok" 2>/dev/null && return 0
+        ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o ConnectTimeout=10 -o BatchMode=yes -i "$IDENTITY_EXPANDED" -p "$PORT" "$USER@$HOST" "echo ok" 2>/dev/null && return 0
     fi
-    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes $SSH_OPTS "$USER@$HOST" "echo ok" 2>/dev/null
+    ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o ConnectTimeout=10 -o BatchMode=yes $SSH_OPTS "$USER@$HOST" "echo ok" 2>/dev/null
 }
 
 add_key_via_password() {
@@ -95,7 +97,7 @@ add_key_via_password() {
     fi
 
     PUBKEY=$(cat "${IDENTITY_EXPANDED}.pub")
-    sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -p "$PORT" "$USER@$HOST" "mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' '$PUBKEY' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" 2>/dev/null || {
+    sshpass -e ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o ConnectTimeout=10 -p "$PORT" "$USER@$HOST" "mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' '$PUBKEY' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" 2>/dev/null || {
         echo "Failed to add key via password"
         return 1
     }
@@ -147,10 +149,17 @@ ssh_cmd() {
 }
 
 start_stub_remote() {
-    ssh_cmd "python2 - <<'PY' 2>/dev/null || python - <<'PY'
+    # Single heredoc with the interpreter resolved BEFORE it (the proven ssh.ts pattern). The old
+    # "python2 - <<'PY' ... || python - <<'PY' ... PY" put two heredocs on one line with a single
+    # terminator: the fallback interpreter received an empty program, exited 0, and the launcher
+    # reported success without ever starting the stub. Resolve the interpreter up front and exit
+    # non-zero loudly if it is missing or the stub dies, so a false success cannot slip through.
+    ssh_cmd "PYBIN=\$(command -v python3 || command -v python2 || command -v python) || exit 127
+\"\$PYBIN\" - <<'PY'
 import os
 import subprocess
 import time
+import sys
 
 null_in = open('/dev/null', 'rb')
 null_out = open('/dev/null', 'ab')
@@ -170,14 +179,38 @@ proc = subprocess.Popen(
     preexec_fn=os.setsid,
 )
 time.sleep(2)
-import sys
 sys.exit(0 if proc.poll() is None else 1)
 PY"
-    sleep 2
+}
+
+kill_stub_remote() {
+    # Targeted stub teardown mirroring the plugin's bootstrap kill: terminate ONLY the pid recorded in
+    # this install's run/stub.pid, after verifying it still refers to the stub (pids get reused). The
+    # old blanket `pkill -f 'opencode-remote-stub'` killed every stub on the host, including a sibling
+    # workspace's stub. Fall back to the name-based pkill only when no pid file exists, so an older
+    # stub that never wrote one is still cleaned up on the upgrade path.
+    ssh_cmd "PIDFILE='$REMOTE_BASE/run/stub.pid'
+if [ -f \"\$PIDFILE\" ]; then
+    OLD_PID=\$(cat \"\$PIDFILE\" 2>/dev/null)
+    case \"\$OLD_PID\" in
+        ''|*[!0-9]*) ;;
+        *)
+            if tr '\\0' ' ' < \"/proc/\$OLD_PID/cmdline\" 2>/dev/null | grep -q 'opencode-remote-stub'; then
+                kill \"\$OLD_PID\" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    rm -f \"\$PIDFILE\" 2>/dev/null || true
+else
+    pkill -f 'opencode-remote-stub' 2>/dev/null || true
+fi"
 }
 
 cleanup() {
     rm -f "$CONTROL_SOCKET"
+    # TOKEN_FILE is set later; clean it up too if we got as far as creating it.
+    [ -n "${TOKEN_FILE:-}" ] && rm -f "$TOKEN_FILE"
+    return 0
 }
 trap cleanup EXIT
 
@@ -224,32 +257,36 @@ fi
 echo "Using stub: $STUB_BINARY"
 
 echo "[5/6] Uploading stub binary..."
-ssh_cmd "pkill -f 'opencode-remote-stub' 2>/dev/null || true"
+kill_stub_remote
 scp $SCP_OPTS "$STUB_BINARY" "$USER@$HOST:$REMOTE_BASE/bin/opencode-remote-stub"
 ssh_cmd "chmod +x $REMOTE_BASE/bin/opencode-remote-stub"
 echo "OK"
 
 echo "[6/6] Generating auth token and starting stub..."
 TOKEN_FILE=$(mktemp "${TMPDIR:-/tmp}/opencode-remote-token.XXXXXX")
-TOKEN=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p)
-cleanup_token_file() {
-    rm -f "$TOKEN_FILE"
-}
-trap cleanup_token_file EXIT
 chmod 600 "$TOKEN_FILE"
+# openssl preferred; fall back to od (more universally present than xxd). Fail loudly if no token
+# can be produced instead of starting the stub with an empty secret.
+TOKEN=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n')
+if [ -z "$TOKEN" ]; then
+    echo "ERROR: Failed to generate an auth token (need openssl or od on this machine)."
+    exit 1
+fi
 printf '%s' "$TOKEN" > "$TOKEN_FILE"
-chmod 600 "$TOKEN_FILE"
 scp $SCP_OPTS "$TOKEN_FILE" "$USER@$HOST:$REMOTE_BASE/run/stub.token"
 rm -f "$TOKEN_FILE"
-trap cleanup EXIT
 
-ssh_cmd "mkdir -p $REMOTE_BASE/log; pkill -f 'opencode-remote-stub' 2>/dev/null || true"
-start_stub_remote
-if ! ssh_cmd "pgrep -af 'opencode-remote-stub' >/dev/null"; then
-    start_stub_remote
+ssh_cmd "mkdir -p $REMOTE_BASE/log"
+kill_stub_remote
+# The launcher now exits non-zero when the stub dies or no interpreter exists; pgrep below is the
+# independent verifier, so tolerate the launcher status here and let the retry + final check decide.
+start_stub_remote || true
+if ! ssh_cmd "pgrep -af 'opencode-remote-stub' >/dev/null 2>&1"; then
+    start_stub_remote || true
 fi
-if ! ssh_cmd "pgrep -af 'opencode-remote-stub' >/dev/null"; then
-    echo "ERROR: Stub failed to stay running on the remote host"
+if ! ssh_cmd "pgrep -af 'opencode-remote-stub' >/dev/null 2>&1"; then
+    echo "ERROR: Stub failed to start on the remote host."
+    echo "Ensure a python3/python2/python interpreter exists on the remote and the stub binary is executable."
     echo "Remote log (if any):"
     ssh_cmd "cat $REMOTE_BASE/log/stub.log 2>/dev/null || true"
     exit 1

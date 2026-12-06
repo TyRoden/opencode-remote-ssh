@@ -7,12 +7,26 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/opencode-ai/opencode-remote-stub/internal/state"
 )
+
+// idPattern restricts workspace/session/permission identifiers to a single safe
+// path component. Identifiers arrive from untrusted request bodies and URL paths and
+// are used to build filesystem paths (and in DeleteWorkspace's os.RemoveAll), so they
+// must never contain path separators or traversal segments.
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// validID reports whether id is a non-empty, single-component filesystem-safe
+// identifier. It rejects empty strings, ".", "..", and anything containing a path
+// separator or characters outside the allowlist.
+func validID(id string) bool {
+	return id != "" && id != "." && id != ".." && idPattern.MatchString(id)
+}
 
 type Handler struct {
 	st        *state.State
@@ -169,6 +183,10 @@ func (h *Handler) WorkspaceList(w http.ResponseWriter, r *http.Request) {
 			Error(w, 400, "invalid_request", err.Error())
 			return
 		}
+		if !validID(ws.ID) {
+			Error(w, 400, "invalid_request", "workspace id must match [A-Za-z0-9][A-Za-z0-9._-]*")
+			return
+		}
 		ws.Status = "ready"
 		ws.CreatedAt = time.Now().UnixMilli()
 		if ws.Extra == nil {
@@ -234,15 +252,26 @@ func WithWorkspaceRoutes(mux *http.ServeMux, require func(http.HandlerFunc) http
 
 		id := path
 		if r.Method == http.MethodDelete {
-			if err := h.st.DeleteWorkspace(id); err != nil {
-				Error(w, 500, "internal_error", err.Error())
-				return
-			}
-			JSON(w, 200, true)
+			h.WorkspaceDelete(id, w, r)
 			return
 		}
 		Error(w, 405, "method_not_allowed", "only DELETE supported")
 	}))
+}
+
+// WorkspaceDelete removes a workspace by id. The id is validated before it reaches
+// state.DeleteWorkspace (which os.RemoveAll's a path built from it), so a traversal
+// or separator-bearing id can never escape the state directory.
+func (h *Handler) WorkspaceDelete(id string, w http.ResponseWriter, r *http.Request) {
+	if !validID(id) {
+		Error(w, 400, "invalid_request", "workspace id must match [A-Za-z0-9][A-Za-z0-9._-]*")
+		return
+	}
+	if err := h.st.DeleteWorkspace(id); err != nil {
+		Error(w, 500, "internal_error", err.Error())
+		return
+	}
+	JSON(w, 200, true)
 }
 
 func (h *Handler) WorkspaceSessionRestore(workspaceID string, w http.ResponseWriter, r *http.Request) {
@@ -296,6 +325,9 @@ func (h *Handler) SessionCreate(w http.ResponseWriter, r *http.Request) {
 	sessionID := req.ID
 	if sessionID == "" {
 		sessionID = fmt.Sprintf("sess_%d", time.Now().UnixMilli())
+	} else if !validID(sessionID) {
+		Error(w, 400, "invalid_request", "session id must match [A-Za-z0-9][A-Za-z0-9._-]*")
+		return
 	}
 	se := &state.Session{
 		ID:          sessionID,
@@ -374,6 +406,10 @@ func (h *Handler) SessionGet(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) SessionDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Path[len("/session/"):]
+	if !validID(id) {
+		Error(w, 400, "invalid_request", "session id must match [A-Za-z0-9][A-Za-z0-9._-]*")
+		return
+	}
 	if err := h.st.DeleteSession(id); err != nil {
 		Error(w, 500, "internal_error", err.Error())
 		return
@@ -529,6 +565,10 @@ func (h *Handler) executeCommandLike(w http.ResponseWriter, se *state.Session, o
 	if cwd == "" {
 		cwd = se.Directory
 	}
+	// Normalize once at the boundary so the approval check, the permission pattern,
+	// and the exec working directory all operate on the resolved path. This closes
+	// the traversal/symlink bypass at its source rather than at each consumer.
+	cwd = state.CanonicalPath(cwd)
 
 	approval := h.st.ConsumeApproval(se.WorkspaceID, cwd)
 	if approval == nil {

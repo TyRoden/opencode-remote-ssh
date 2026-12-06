@@ -26,6 +26,17 @@ export interface ResolvedPluginConfig extends PluginConfig {
 }
 
 export function resolveConfig(input: PluginConfig): ResolvedPluginConfig {
+  // `shared` lease mode is not implemented: the lease store keeps one holder per host, so a second
+  // `shared` acquire would silently overwrite the first and its release would become a no-op. Reject
+  // it loudly at config resolution instead of letting it fail silently at runtime.
+  if (input?.defaults?.leaseMode === "shared") {
+    throw new Error(
+      "[opencode-remote] leaseMode 'shared' is not supported: shared host leases are not " +
+        "implemented (the lease store tracks one holder per host). Use 'exclusive' (the default), " +
+        "which allows one workspace per host at a time.",
+    );
+  }
+
   // If no config provided, return empty config and let it fail gracefully at runtime
   if (!input || !input.providers || Object.keys(input.providers).length === 0) {
     return {

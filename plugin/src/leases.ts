@@ -4,6 +4,14 @@ export class LeaseManager {
   private readonly leases = new Map<string, LeaseRecord>();
 
   acquire(host: string, workspaceID: string, mode: LeaseMode): LeaseRecord {
+    // Defense in depth: `shared` is not implemented (one holder per host). Config resolution rejects
+    // it, but trap it here too so no bypass can ever silently overwrite a lease and corrupt state.
+    if (mode === "shared") {
+      throw new Error(
+        `Lease mode 'shared' is not supported for host '${host}'; use 'exclusive' (one workspace per host).`,
+      );
+    }
+
     const current = this.leases.get(host);
     if (mode === "exclusive" && current) {
       throw new Error(`Host '${host}' is already leased by workspace '${current.workspaceID}'`);

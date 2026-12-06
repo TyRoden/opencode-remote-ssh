@@ -3,9 +3,12 @@ package main
 import (
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -42,7 +45,7 @@ func main() {
 	}
 
 	if logFile != "" {
-		f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 		if err != nil {
 			log.Fatalf("failed to open log file: %v", err)
 		}
@@ -110,6 +113,21 @@ func main() {
 		Handler: mux,
 	}
 
+	// Bind before recording the PID so a stale pid file is never written when the port is already
+	// held by another stub (in which case the existing stub's pid file stays authoritative).
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("failed to listen on %s: %v", listenAddr, err)
+	}
+
+	pidPath := filepath.Join(filepath.Dir(tokenFile), "stub.pid")
+	if writeErr := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0600); writeErr != nil {
+		log.Printf("warning: failed to write pid file %s: %v", pidPath, writeErr)
+	} else {
+		defer os.Remove(pidPath)
+		log.Printf("wrote pid file %s", pidPath)
+	}
+
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
@@ -119,7 +137,7 @@ func main() {
 	}()
 
 	log.Printf("stub listening on %s", listenAddr)
-	if err := server.ListenAndServe(); err != http.ErrServerClosed {
+	if err := server.Serve(listener); err != http.ErrServerClosed {
 		log.Fatalf("server error: %v", err)
 	}
 }

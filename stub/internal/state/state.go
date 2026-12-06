@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -82,7 +83,7 @@ func (s *State) Init() error {
 		filepath.Join(s.root, "approvals"),
 	}
 	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0755); err != nil {
+		if err := os.MkdirAll(d, 0700); err != nil {
 			return err
 		}
 	}
@@ -175,9 +176,9 @@ func (s *State) DeleteWorkspace(id string) error {
 
 func (s *State) saveWorkspace(ws *Workspace) error {
 	dir := filepath.Join(s.root, "workspaces", ws.ID)
-	os.MkdirAll(dir, 0755)
+	os.MkdirAll(dir, 0700)
 	data, _ := json.Marshal(ws)
-	return os.WriteFile(filepath.Join(dir, "workspace.json"), data, 0644)
+	return os.WriteFile(filepath.Join(dir, "workspace.json"), data, 0600)
 }
 
 func (s *State) GetSession(id string) (*Session, bool) {
@@ -233,7 +234,7 @@ func (s *State) DeleteSession(id string) error {
 
 func (s *State) saveSession(se *Session) error {
 	data, _ := json.Marshal(se)
-	return os.WriteFile(filepath.Join(s.root, "sessions", se.ID+".json"), data, 0644)
+	return os.WriteFile(filepath.Join(s.root, "sessions", se.ID+".json"), data, 0600)
 }
 
 func (s *State) ListPermissions() []*PermissionRequest {
@@ -294,19 +295,63 @@ func (s *State) saveApproval(a *Approval) error {
 		return err
 	}
 	path := filepath.Join(s.root, "approvals", a.ID+".json")
-	return os.WriteFile(path, data, 0644)
+	return os.WriteFile(path, data, 0600)
+}
+
+// CanonicalPath normalizes a filesystem path so that approval matching cannot be
+// bypassed with ".." segments or symlinks. It cleans the path and, when the path
+// exists, resolves symlinks to their real target. When the path does not exist
+// (EvalSymlinks fails), the cleaned path is returned.
+func CanonicalPath(path string) string {
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+// canonicalPattern canonicalizes the root of an approval glob pattern (the part
+// before a trailing "/**" or "*") so that an approval stored against a symlinked or
+// uncleaned path still matches its real target. The glob suffix is preserved.
+func canonicalPattern(pattern string) string {
+	if strings.HasSuffix(pattern, "/**") {
+		return CanonicalPath(strings.TrimSuffix(pattern, "/**")) + "/**"
+	}
+	if strings.HasSuffix(pattern, "*") {
+		return CanonicalPath(strings.TrimSuffix(pattern, "*")) + "*"
+	}
+	return CanonicalPath(pattern)
+}
+
+// hasTraversal reports whether a raw path or pattern attempts directory traversal
+// via a ".." segment. Checked before canonicalization so escape attempts are caught
+// even when they would otherwise be normalized away.
+func hasTraversal(s string) bool {
+	return strings.Contains(s, "..")
 }
 
 // CheckApproval returns the first approval matching workspaceID and path, if any.
 // It is a read-only check and never consumes one-shot approvals.
+//
+// The requested path and the stored pattern root are canonicalized (clean +
+// symlink-resolved) before matching, and raw traversal attempts are rejected, so an
+// approval granted for one location can never be replayed against a different
+// location reached via ".." or a symlink.
 func (s *State) CheckApproval(workspaceID, path string) *Approval {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if hasTraversal(path) {
+		return nil
+	}
+	canonical := CanonicalPath(path)
 	for _, a := range s.approvals {
 		if a.WorkspaceID != workspaceID {
 			continue
 		}
-		if matchPattern(a.Pattern, path) {
+		if hasTraversal(a.Pattern) {
+			continue
+		}
+		if matchPattern(canonicalPattern(a.Pattern), canonical) {
 			return a
 		}
 	}
@@ -316,14 +361,24 @@ func (s *State) CheckApproval(workspaceID, path string) *Approval {
 // ConsumeApproval removes and returns the first matching one-shot ("once") approval,
 // allowing it to be used exactly one time. "always" approvals are returned unchanged
 // and remain available for repeated use.
+//
+// Path canonicalization and traversal rejection mirror CheckApproval so the two
+// checks can never disagree about what an approval covers.
 func (s *State) ConsumeApproval(workspaceID, path string) *Approval {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if hasTraversal(path) {
+		return nil
+	}
+	canonical := CanonicalPath(path)
 	for id, a := range s.approvals {
 		if a.WorkspaceID != workspaceID {
 			continue
 		}
-		if !matchPattern(a.Pattern, path) {
+		if hasTraversal(a.Pattern) {
+			continue
+		}
+		if !matchPattern(canonicalPattern(a.Pattern), canonical) {
 			continue
 		}
 		if a.Mode == "once" {
@@ -337,6 +392,10 @@ func (s *State) ConsumeApproval(workspaceID, path string) *Approval {
 }
 
 func matchPattern(pattern, path string) bool {
+	// Defense in depth: reject traversal regardless of how the prefix string-matches.
+	if hasTraversal(path) || hasTraversal(pattern) {
+		return false
+	}
 	if pattern == path {
 		return true
 	}
