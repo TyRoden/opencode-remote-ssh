@@ -152,3 +152,54 @@ func TestStubWritesAndRemovesPidFile(t *testing.T) {
 	}
 	_, _ = cmd.Process.Wait()
 }
+
+// TestReadTokenFileTrimsWhitespace is the regression guard for the reporter's "token trailing
+// newline" finding: a token file written with `echo` carries a trailing newline, and comparing the
+// raw bytes against the Authorization header would make every request return 401. The token must be
+// trimmed, and an empty (or whitespace-only) token must be rejected so the stub never runs with a
+// blank secret.
+func TestReadTokenFileTrimsWhitespace(t *testing.T) {
+	dir := t.TempDir()
+
+	cases := []struct {
+		name    string
+		content string
+		want    string
+		wantErr bool
+	}{
+		{name: "plain token", content: "secret-token", want: "secret-token"},
+		{name: "trailing newline", content: "secret-token\n", want: "secret-token"},
+		{name: "trailing CRLF", content: "secret-token\r\n", want: "secret-token"},
+		{name: "surrounding whitespace", content: "  secret-token\t\n", want: "secret-token"},
+		{name: "empty file", content: "", wantErr: true},
+		{name: "whitespace only", content: "  \n\t\n", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, "token-"+strings.ReplaceAll(tc.name, " ", "_"))
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readTokenFile(path)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("readTokenFile(%q) = %q, want error", tc.name, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("readTokenFile(%q): unexpected error: %v", tc.name, err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("readTokenFile(%q) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		if _, err := readTokenFile(filepath.Join(dir, "does-not-exist")); err == nil {
+			t.Fatal("readTokenFile on a missing file must return an error")
+		}
+	})
+}

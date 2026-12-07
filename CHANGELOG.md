@@ -9,6 +9,7 @@ All notable changes to opencode-remote-ssh will be documented in this file.
 - Closed an approval-pattern bypass in the remote stub: command working directories are now canonicalized (cleaned and symlink-resolved) before approval matching, so a one-shot approval for a directory can no longer be escaped with `..` segments or symlinks.
 - Rejected path-traversal in remote stub workspace/session identifiers; IDs containing path separators or `..` are refused instead of writing or deleting files outside the stub state directory.
 - The remote stub now creates its token, state, approval, and log files owner-only (`0600`/`0700`) instead of world-readable.
+- The remote auth token is now installed atomically at `0600` (upload to a temp path, `chmod`, then move into place) instead of relying on `scp` mode preservation, so the shared secret is no longer world-readable on the remote host. Reported by @adi-IL in #2.
 
 ### Fixed
 
@@ -21,6 +22,7 @@ All notable changes to opencode-remote-ssh will be documented in this file.
 - `opencode-remote-cli.sh init` no longer truncates the user's OpenCode config to an empty file while reporting success.
 - Old remote stub processes are now terminated by their recorded PID (cmdline-verified) instead of a blanket `pkill`, so sibling workspaces on the same host are no longer killed.
 - The plugin state file is written atomically (temp file + rename), so a crash mid-write can no longer wipe all bindings and leases.
+- The remote stub now trims surrounding whitespace from its token file, so a token written with a trailing newline (e.g. via `echo`) no longer makes every request fail with 401. Reported by @adi-IL in #2.
 
 ### Changed
 
@@ -30,6 +32,10 @@ All notable changes to opencode-remote-ssh will be documented in this file.
 ### Added
 
 - Consolidated test entry point `npm run test:all`, plus new regression suites covering the fixes above (stub security, SSH tunnel lifecycle, binding lifecycle, V2 routing/permissions, CLI config mutation, and the setup-host launcher).
+
+### Acknowledgments
+
+- Thanks to @adi-IL for the detailed testing report (#2), which surfaced the stub token-handling and remote token-permission issues addressed above and prompted a full re-audit of the plugin and stub.
 
 ## [1.1.5] - 2026-09-14
 

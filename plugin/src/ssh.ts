@@ -245,8 +245,19 @@ export class SSHManager {
 
     writeFileSync(tokenPath, token, { mode: 0o600 });
     chmodSync(tokenPath, 0o600);
+    const tokenRemoteTemp = `${tokenFile}.tmp`;
     try {
-      await this.scp(tokenPath, sshConfig, identityFile, `${sshConfig.user}@${sshConfig.host}:${tokenFile}`);
+      // scp does not preserve mode bits, so the remote copy could land world-readable under a
+      // typical umask. Install it atomically at 0600 (same pattern as installStub) so the shared
+      // secret is never readable by other users on the host.
+      await this.scp(tokenPath, sshConfig, identityFile, `${sshConfig.user}@${sshConfig.host}:${tokenRemoteTemp}`);
+      await this.execSSH(
+        sshArgs,
+        `chmod 600 ${shellQuote(tokenRemoteTemp)} && mv -f ${shellQuote(tokenRemoteTemp)} ${shellQuote(tokenFile)} && chmod 600 ${shellQuote(tokenFile)}`,
+      );
+    } catch (error) {
+      await this.execSSHAllowFailure(sshArgs, `rm -f ${shellQuote(tokenRemoteTemp)}`);
+      throw error;
     } finally {
       try {
         unlinkSync(tokenPath);

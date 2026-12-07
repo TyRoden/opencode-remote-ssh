@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -31,6 +32,21 @@ func init() {
 	flag.StringVar(&logFile, "log-file", "", "log file path")
 }
 
+// readTokenFile reads the shared-secret token from path and trims surrounding whitespace. A token
+// file written with a trailing newline (e.g. via `echo`) would otherwise make every Authorization
+// header mismatch and return 401. An empty token is an error so the stub never runs with a blank secret.
+func readTokenFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return nil, fmt.Errorf("token file %q is empty after trimming whitespace", path)
+	}
+	return []byte(trimmed), nil
+}
+
 func main() {
 	flag.Parse()
 
@@ -39,7 +55,7 @@ func main() {
 		log.Fatal("both --token-file and --state-dir are required")
 	}
 
-	token, err := os.ReadFile(tokenFile)
+	token, err := readTokenFile(tokenFile)
 	if err != nil {
 		log.Fatalf("failed to read token file: %v", err)
 	}

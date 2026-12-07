@@ -273,7 +273,10 @@ if [ -z "$TOKEN" ]; then
     exit 1
 fi
 printf '%s' "$TOKEN" > "$TOKEN_FILE"
-scp $SCP_OPTS "$TOKEN_FILE" "$USER@$HOST:$REMOTE_BASE/run/stub.token"
+# scp does not preserve mode bits, so install the token atomically at 0600 (temp + chmod + mv) so
+# the shared secret is never world-readable on the host.
+scp $SCP_OPTS "$TOKEN_FILE" "$USER@$HOST:$REMOTE_BASE/run/stub.token.tmp"
+ssh_cmd "chmod 600 $REMOTE_BASE/run/stub.token.tmp && mv -f $REMOTE_BASE/run/stub.token.tmp $REMOTE_BASE/run/stub.token && chmod 600 $REMOTE_BASE/run/stub.token"
 rm -f "$TOKEN_FILE"
 
 ssh_cmd "mkdir -p $REMOTE_BASE/log"
