@@ -58,7 +58,7 @@ case "$ACTION" in
         fi
 
         if [ ! -x "$STUB_BINARY" ]; then
-            echo "ERROR: Stub binary not found or not executable at $STUB_BINARY (build it first: cd stub && go build -o bin/opencode-remote-stub ./cmd)."
+            echo "ERROR: Stub binary not found or not executable at $STUB_BINARY (build it first: cd stub && CGO_ENABLED=0 go build -o bin/opencode-remote-stub ./cmd)."
             exit 1
         fi
 

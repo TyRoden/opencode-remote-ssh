@@ -247,7 +247,9 @@ STUB_BINARY="$PROJECT_ROOT/stub/bin/opencode-remote-stub"
 if [ ! -f "$STUB_BINARY" ]; then
     echo "Stub binary not found at $STUB_BINARY"
     echo "Building stub..."
-    (cd "$PROJECT_ROOT/stub" && go build -o "$STUB_BINARY" ./cmd)
+    # CGO_ENABLED=0 produces a static binary so the stub runs on hosts with
+    # older glibc; a dynamic build can fail there with "version GLIBC_x.xx not found".
+    (cd "$PROJECT_ROOT/stub" && CGO_ENABLED=0 go build -o "$STUB_BINARY" ./cmd)
 fi
 
 if [ ! -f "$STUB_BINARY" ]; then
