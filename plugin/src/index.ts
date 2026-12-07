@@ -1,6 +1,7 @@
 import type { PluginInput, WorkspaceAdapter, WorkspaceInfo, WorkspaceTarget } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { resolveConfig, type ResolvedPluginConfig } from "./config.js";
+import { HostStubStore } from "./hostStubs.js";
 import { LeaseManager } from "./leases.js";
 import { ProviderRegistry } from "./provider.js";
 import { SSHManager, type BootstrapResult } from "./ssh.js";
@@ -20,6 +21,7 @@ export interface RemoteTransport {
 
 const leases = new LeaseManager();
 const state = new RuntimeState();
+const hostStubs = new HostStubStore();
 let config: ResolvedPluginConfig;
 let sshManager: RemoteTransport;
 let providers: ProviderRegistry;
@@ -291,6 +293,10 @@ function _stateForTesting() {
   return state;
 }
 
+function _hostStubsForTesting() {
+  return hostStubs;
+}
+
 function _leasesForTesting() {
   return leases;
 }
@@ -312,6 +318,7 @@ function _rehydrateForTesting() {
 }
 
 void _stateForTesting;
+void _hostStubsForTesting;
 void _leasesForTesting;
 void _providersForTesting;
 void _sshManagerForTesting;
@@ -338,7 +345,7 @@ export async function _initRuntimeForTesting(
   providerRegistry?: ProviderRegistry,
 ): Promise<void> {
   config = resolveConfig(options ?? { providers: {} });
-  sshManager = transport ?? new SSHManager(config);
+  sshManager = transport ?? new SSHManager(config, { hostStubs });
   providers = providerRegistry ?? new ProviderRegistry(config, leases);
   rehydrateLeasesFromState();
 }
@@ -453,7 +460,7 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
   }
 
   config = resolveConfig((options as ResolvedPluginConfig | undefined) ?? { providers: {} });
-  sshManager = new SSHManager(config);
+  sshManager = new SSHManager(config, { hostStubs });
   providers = new ProviderRegistry(config, leases);
   rehydrateLeasesFromState();
   input.experimental_workspace.register("ssh-provider", sshProviderAdaptor);
@@ -559,7 +566,8 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
           const bindings = [];
           for (const binding of listBindings()) {
             try {
-              bindings.push(redactBinding(await ensureBindingReady(binding)));
+              const ready = await ensureBindingReady(binding);
+              bindings.push({ ...redactBinding(ready), hostStub: hostStubs.get(ready.host) });
             } catch (error) {
               // A binding that cannot be recovered is dropped, but its tunnel must be torn down
               // too — otherwise the local ssh process (recorded only in the deleted binding) is
@@ -650,6 +658,7 @@ export default async function OpencodeRemotePlugin(input: PluginInput, options?:
               sessionID: binding.sessionID,
               localPort: binding.localPort,
               reused: !createdForDoctor,
+              hostStub: hostStubs.get(binding.host),
               health: await response.json(),
             });
           } catch (error) {

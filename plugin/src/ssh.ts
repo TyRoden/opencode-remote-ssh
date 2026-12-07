@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { createConnection } from "node:net";
 import type { ResolvedPluginConfig } from "./config.js";
+import type { HostStubStoreLike } from "./hostStubs.js";
 import type { ResolvedHost, WorkspaceBinding } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -49,6 +50,27 @@ export interface SSHManagerDeps {
   now(): number;
   /** Raw process command line (NUL-separated on Linux), or null when the PID is gone. */
   readCmdline(pid: number): string | null;
+  /**
+   * Per-host known-good stub records. Optional: when absent the manager neither reads nor writes
+   * host version requirements (e.g. in unit tests that do not exercise the recording path).
+   */
+  hostStubs?: HostStubStoreLike;
+  /**
+   * Runs a remote command over SSH and returns trimmed stdout. Optional; defaults to the real `ssh`
+   * exec. Injectable so the stub-install validation flow (upload → validate → commit) can be driven
+   * deterministically in tests without a live host.
+   */
+  execSSH?(sshArgs: string[], command: string): Promise<string>;
+  /**
+   * Copies a local file to the remote host. Optional; defaults to the real `scp`. Injectable for the
+   * same reason as execSSH.
+   */
+  scp?(
+    localPath: string,
+    sshConfig: ResolvedHost["host"]["ssh"],
+    identityFile: string | undefined,
+    destination: string,
+  ): Promise<void>;
 }
 
 /**
@@ -150,6 +172,32 @@ export function buildRemoteStartCommand(installRoot: string, remotePort: number)
   ].join("\n");
 }
 
+/**
+ * Detect whether a remote command's output indicates the candidate stub binary cannot execute on
+ * this host. This is the safety check that runs a freshly-uploaded candidate on the host (with `-h`,
+ * which the Go flag package answers with usage and exit 0 before any side effect) BEFORE it is
+ * allowed to overwrite the installed stub. A binary built against a newer glibc than the host has,
+ * or for the wrong architecture, fails at load time with one of these loader messages instead of
+ * printing usage. Returns the offending output when incompatible, or undefined when the binary
+ * loaded cleanly. Exported for unit testing.
+ */
+export function detectLoaderIncompatibility(output: string): string | undefined {
+  const text = output ?? "";
+  // glibc version mismatch, e.g. "version `GLIBC_2.34' not found (required by ...)".
+  if (/GLIBC_[0-9][0-9.]*[^\n]*not found/.test(text)) {
+    return text.trim();
+  }
+  // Generic dynamic-loader failure, e.g. "error while loading shared libraries: libfoo.so => not found".
+  if (/error while loading shared libraries/.test(text)) {
+    return text.trim();
+  }
+  // Wrong architecture / non-ELF, e.g. "cannot execute binary file: Exec format error".
+  if (/cannot execute binary file/.test(text) || /Exec format error/.test(text)) {
+    return text.trim();
+  }
+  return undefined;
+}
+
 async function defaultIsPortListening(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = createConnection({ host: "127.0.0.1", port });
@@ -240,6 +288,9 @@ export class SSHManager {
     const localStubHash = this.sha256File(stubPath);
     const remoteStubHash = await this.remoteStubHash(sshArgs, stubBinary);
     if (remoteStubHash !== localStubHash) {
+      // installStub validates the candidate on the host before it replaces the installed stub, so a
+      // binary that cannot execute here (e.g. built against a newer glibc than this host has) can
+      // never clobber a working remote stub. Hash equality alone is not a compatibility signal.
       await this.installStub(stubPath, sshArgs, sshConfig, identityFile, stubBinary);
     }
 
@@ -278,6 +329,11 @@ export class SSHManager {
       await this.closeTunnel(localPort, tunnelPID).catch(() => {});
       throw error;
     }
+
+    // The tunnel is verified healthy: record this host's version requirements and the running
+    // stub's hash as the known-good anchor for future bootstraps. Best-effort — recording must
+    // never fail an otherwise successful connection.
+    await this.recordVerifiedStub(sshArgs, stubBinary, target.host.name);
 
     return {
       remotePort,
@@ -356,6 +412,9 @@ export class SSHManager {
   }
 
   private async execSSH(sshArgs: string[], command: string): Promise<string> {
+    if (this.deps.execSSH) {
+      return this.deps.execSSH(sshArgs, command);
+    }
     const { stdout } = await execFileAsync("ssh", [...sshArgs, command], {
       timeout: this.config.tunnel.connectTimeoutMs * 2,
     });
@@ -376,6 +435,10 @@ export class SSHManager {
     identityFile: string | undefined,
     destination: string,
   ): Promise<void> {
+    if (this.deps.scp) {
+      await this.deps.scp(localPath, sshConfig, identityFile, destination);
+      return;
+    }
     const args = [
       "-o",
       "BatchMode=yes",
@@ -411,10 +474,121 @@ export class SSHManager {
   ): Promise<void> {
     const tempPath = `${remotePath}.upload-${process.pid}-${Date.now()}`;
     await this.scp(localPath, sshConfig, identityFile, `${sshConfig.user}@${sshConfig.host}:${tempPath}`);
+    await this.execSSH(sshArgs, `chmod +x ${shellQuote(tempPath)}`);
+    // Validate the candidate on the host BEFORE it replaces the installed stub. Running it with -h
+    // makes the Go flag package print usage and exit before any side effect, so this is a safe load
+    // test: a binary that cannot execute here (glibc/arch mismatch) fails with a loader error. Only
+    // a candidate the loader accepts is moved into place; otherwise the existing remote stub is
+    // preserved and the failure is surfaced instead of silently bricking the host.
+    const validation = await this.validateStubCandidate(sshArgs, tempPath);
+    if (!validation.ok) {
+      await this.execSSHAllowFailure(sshArgs, `rm -f ${shellQuote(tempPath)}`);
+      throw new Error(validation.message);
+    }
     await this.execSSH(
       sshArgs,
-      `chmod +x ${shellQuote(tempPath)} && mv -f ${shellQuote(tempPath)} ${shellQuote(remotePath)} && chmod +x ${shellQuote(remotePath)}`,
+      `mv -f ${shellQuote(tempPath)} ${shellQuote(remotePath)} && chmod +x ${shellQuote(remotePath)}`,
     );
+  }
+
+  /**
+   * Run a freshly-uploaded candidate stub on the host with `-h` (answered by the Go flag package
+   * with usage + exit 0 before any side effect) and decide whether the loader accepts it. Returns
+   * ok:false — never allowing the overwrite — when the binary cannot execute here or when the check
+   * itself could not run, so the existing remote stub is always preserved on any doubt.
+   */
+  private async validateStubCandidate(
+    sshArgs: string[],
+    remoteTempPath: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    try {
+      // Merge stderr so loader errors are captured, and append the exit code for diagnostics. The
+      // trailing echo makes the overall command exit 0, so a non-zero candidate exit does not throw
+      // here; compatibility is decided by the loader-error patterns in the output, not the exit code.
+      const output = await this.execSSH(
+        sshArgs,
+        `${shellQuote(remoteTempPath)} -h 2>&1; echo "__STUB_CHECK_EXIT__$?"`,
+      );
+      const incompat = detectLoaderIncompatibility(output);
+      if (incompat) {
+        return {
+          ok: false,
+          message:
+            "Refusing to install the stub binary: it cannot execute on this host, so the existing " +
+            `remote stub was left untouched. Loader output: ${incompat}. Rebuild the stub as a static ` +
+            "binary (CGO_ENABLED=0) or for a target matching this host's glibc/architecture.",
+        };
+      }
+      return { ok: true, message: "" };
+    } catch (error) {
+      // The validation command itself could not run (SSH failure). Do not silently allow the
+      // overwrite; surface the failure so the caller aborts rather than clobbering the remote stub.
+      return {
+        ok: false,
+        message:
+          "Could not validate the stub binary on the remote host before installing it; the existing " +
+          `remote stub was left untouched. Validation error: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /**
+   * After a tunnel is verified healthy, probe the host's runtime version requirements and the
+   * running stub's hash, and store them as this host's known-good record. Best-effort: any failure
+   * is swallowed so recording can never fail a successful connection.
+   */
+  private async recordVerifiedStub(
+    sshArgs: string[],
+    stubBinary: string,
+    hostKey: string,
+  ): Promise<void> {
+    const store = this.deps.hostStubs;
+    if (!store) {
+      return;
+    }
+    try {
+      const probe = await this.execSSH(
+        sshArgs,
+        [
+          'echo "GLIBC:$(ldd --version 2>/dev/null | head -1)"',
+          'echo "ARCH:$(uname -m 2>/dev/null)"',
+          `echo "HASH:$(sha256sum ${shellQuote(stubBinary)} 2>/dev/null | awk '{print $1}')"`,
+        ].join("; "),
+      );
+      const glibc = this.parseProbeField(probe, "GLIBC");
+      const arch = this.parseProbeField(probe, "ARCH");
+      const stubHash = this.parseProbeField(probe, "HASH");
+      if (!stubHash) {
+        // Could not read the running stub's hash; a record without it is not a useful anchor.
+        return;
+      }
+      store.set({
+        hostKey,
+        stubHash,
+        glibc: this.extractGlibcVersion(glibc),
+        arch,
+        verifiedAt: this.deps.now(),
+      });
+    } catch {
+      // Recording is best-effort; never fail the connection over it.
+    }
+  }
+
+  private parseProbeField(output: string, field: string): string {
+    const prefix = `${field}:`;
+    for (const line of (output ?? "").split("\n")) {
+      if (line.startsWith(prefix)) {
+        return line.slice(prefix.length).trim();
+      }
+    }
+    return "";
+  }
+
+  private extractGlibcVersion(lddLine: string): string {
+    // `ldd --version` prints e.g. "ldd (Debian GLIBC 2.19-18+deb8u10) 2.19" or "ldd (GNU libc) 2.35";
+    // the effective version is the trailing token.
+    const match = (lddLine ?? "").match(/([0-9]+\.[0-9]+)\s*$/);
+    return match ? match[1] : (lddLine ?? "").trim();
   }
 
   private sha256File(path: string): string {

@@ -1,7 +1,7 @@
 import { resolveConfig } from "./config.js";
-import { SSHManager, sshTunnelCmdlineMatches, killOldStubCommand, shellQuote, buildRemoteStartCommand } from "./ssh.js";
+import { SSHManager, sshTunnelCmdlineMatches, killOldStubCommand, shellQuote, buildRemoteStartCommand, detectLoaderIncompatibility } from "./ssh.js";
 import type { SSHManagerDeps, TunnelChild } from "./ssh.js";
-import type { ResolvedHost, SSHConfig, WorkspaceBinding } from "./types.js";
+import type { HostStubRecord, ResolvedHost, SSHConfig, WorkspaceBinding } from "./types.js";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -482,6 +482,167 @@ async function testBuildRemoteStartCommandIsApostropheSafe() {
   }
 }
 
+// --- stub-install validation: never overwrite a working remote stub with an unrunnable binary ---
+// The field failure this guards: a locally-rebuilt stub (dynamically linked against a newer glibc)
+// overwrote the healthy static stub on an old-glibc host, bricking it. installStub must validate the
+// candidate on the host before committing it, and refuse (preserving the existing stub) otherwise.
+
+function testDetectLoaderIncompatibility() {
+  // The exact failure observed in the field: newer-glibc binary on an old host.
+  const glibcMismatch =
+    "/home/ops/.opencode-remote/bin/opencode-remote-stub: /lib/x86_64-linux-gnu/libc.so.6: " +
+    "version `GLIBC_2.34' not found (required by /home/ops/.opencode-remote/bin/opencode-remote-stub)\n" +
+    "__STUB_CHECK_EXIT__127";
+  assert(detectLoaderIncompatibility(glibcMismatch) !== undefined, "expected a GLIBC_2.34 mismatch to be detected");
+  assert(
+    detectLoaderIncompatibility("version `GLIBC_2.32' not found") !== undefined,
+    "expected a GLIBC_2.32 mismatch to be detected",
+  );
+  // Wrong architecture / non-ELF.
+  assert(
+    detectLoaderIncompatibility("cannot execute binary file: Exec format error") !== undefined,
+    "expected an exec format error to be detected",
+  );
+  // Generic dynamic-loader failure.
+  assert(
+    detectLoaderIncompatibility("error while loading shared libraries: libfoo.so.1 => not found") !== undefined,
+    "expected a shared-library failure to be detected",
+  );
+  // A healthy binary printing usage must be accepted.
+  const usage = "Usage of /home/ops/stub:\n  -listen string\n        listen address\n__STUB_CHECK_EXIT__0";
+  assert(detectLoaderIncompatibility(usage) === undefined, "expected usage output to be accepted");
+  // Empty / unrelated output is accepted: if the binary loaded at all, loader compatibility is not
+  // this check's concern.
+  assert(detectLoaderIncompatibility("") === undefined, "expected empty output to be accepted");
+  assert(
+    detectLoaderIncompatibility("flag provided but not defined: -h") === undefined,
+    "expected a flag complaint (binary loaded fine) to be accepted",
+  );
+}
+
+async function testInstallStubRefusesIncompatibleCandidate() {
+  const state = newFakeState();
+  const commands: string[] = [];
+  const manager = new SSHManager(
+    testConfig(),
+    makeFakeDeps(state, {
+      scp: async () => {},
+      execSSH: async (_args, command) => {
+        commands.push(command);
+        if (command.includes("-h")) {
+          // The candidate fails to load on this host.
+          return "version `GLIBC_2.34' not found (required by stub)\n__STUB_CHECK_EXIT__127";
+        }
+        return "";
+      },
+    }),
+  );
+
+  await assertThrows(
+    () =>
+      (
+        manager as unknown as {
+          installStub: (
+            localPath: string,
+            sshArgs: string[],
+            sshConfig: SSHConfig,
+            identity: string | undefined,
+            remotePath: string,
+          ) => Promise<void>;
+        }
+      ).installStub("/local/stub", [], sshConfig, undefined, "/remote/stub"),
+    /cannot execute on this host/,
+    "expected installStub to refuse an incompatible candidate",
+  );
+
+  // The decisive regression assertion: the candidate must NOT have been moved into the install path.
+  assert(!commands.some((c) => c.includes("mv -f")), "expected the incompatible candidate to NOT be moved into place");
+  // The rejected temp candidate must be cleaned up.
+  assert(commands.some((c) => c.includes("rm -f")), "expected the rejected temp candidate to be cleaned up");
+}
+
+async function testInstallStubInstallsCompatibleCandidate() {
+  const state = newFakeState();
+  const commands: string[] = [];
+  const manager = new SSHManager(
+    testConfig(),
+    makeFakeDeps(state, {
+      scp: async () => {},
+      execSSH: async (_args, command) => {
+        commands.push(command);
+        if (command.includes("-h")) {
+          // The candidate loads cleanly and prints usage.
+          return "Usage of stub:\n  -listen string\n__STUB_CHECK_EXIT__0";
+        }
+        return "";
+      },
+    }),
+  );
+
+  await (
+    manager as unknown as {
+      installStub: (
+        localPath: string,
+        sshArgs: string[],
+        sshConfig: SSHConfig,
+        identity: string | undefined,
+        remotePath: string,
+      ) => Promise<void>;
+    }
+  ).installStub("/local/stub", [], sshConfig, undefined, "/remote/stub");
+
+  assert(
+    commands.some((c) => c.includes("mv -f") && c.includes("/remote/stub")),
+    "expected a compatible candidate to be moved into the install path",
+  );
+}
+
+async function testRecordVerifiedStubStoresHostRequirements() {
+  const state = newFakeState();
+  const records = new Map<string, HostStubRecord>();
+  const fakeStore = {
+    get: (key: string) => records.get(key),
+    set: (record: HostStubRecord) => {
+      records.set(record.hostKey, record);
+    },
+  };
+  const manager = new SSHManager(
+    testConfig(),
+    makeFakeDeps(state, {
+      hostStubs: fakeStore,
+      execSSH: async (_args, command) => {
+        if (command.includes("ldd --version")) {
+          return "GLIBC:ldd (Debian GLIBC 2.19-18+deb8u10) 2.19\nARCH:x86_64\nHASH:abc123def456";
+        }
+        return "";
+      },
+    }),
+  );
+
+  await (
+    manager as unknown as {
+      recordVerifiedStub: (sshArgs: string[], stubBinary: string, hostKey: string) => Promise<void>;
+    }
+  ).recordVerifiedStub([], "/remote/stub", "host1");
+
+  const rec = records.get("host1");
+  assert(rec !== undefined, "expected a host stub record to be stored");
+  assertEqual(rec.stubHash, "abc123def456", "expected the running stub hash to be recorded");
+  assertEqual(rec.glibc, "2.19", "expected the host glibc version to be extracted");
+  assertEqual(rec.arch, "x86_64", "expected the host architecture to be recorded");
+}
+
+async function testRecordVerifiedStubIsNoopWithoutStore() {
+  const state = newFakeState();
+  const manager = new SSHManager(testConfig(), makeFakeDeps(state));
+  // No hostStubs injected: recording must be a silent no-op, never a throw.
+  await (
+    manager as unknown as {
+      recordVerifiedStub: (sshArgs: string[], stubBinary: string, hostKey: string) => Promise<void>;
+    }
+  ).recordVerifiedStub([], "/remote/stub", "host1");
+}
+
 async function run() {
   testSshTunnelCmdlineMatches();
   await testEnsureTunnelDoesNotScanWhenServiceDown();
@@ -498,6 +659,11 @@ async function run() {
   await testKillOldStubCommandIgnoresGarbagePidFile();
   testShellQuote();
   await testBuildRemoteStartCommandIsApostropheSafe();
+  testDetectLoaderIncompatibility();
+  await testInstallStubRefusesIncompatibleCandidate();
+  await testInstallStubInstallsCompatibleCandidate();
+  await testRecordVerifiedStubStoresHostRequirements();
+  await testRecordVerifiedStubIsNoopWithoutStore();
   console.log("ssh.test.ts: ok");
 }
 

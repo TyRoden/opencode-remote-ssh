@@ -10,7 +10,7 @@
   "types": "./dist/v2.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node dist/state.test.js && node dist/ssh.test.js && node dist/index.test.js",
+    "test": "npm run build && node dist/state.test.js && node dist/hostStubs.test.js && node dist/ssh.test.js && node dist/index.test.js",
     "test:v2": "bun test src/v2.test.ts",
     "verify:remote": "npm run build && node ../scripts/verify-remote-lifecycle.mjs"
   },
