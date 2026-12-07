@@ -4,6 +4,8 @@ All notable changes to opencode-remote-ssh will be documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-06
+
 ### Security
 
 - Closed an approval-pattern bypass in the remote stub: command working directories are now canonicalized (cleaned and symlink-resolved) before approval matching, so a one-shot approval for a directory can no longer be escaped with `..` segments or symlinks.
