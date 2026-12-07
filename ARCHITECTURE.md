@@ -146,6 +146,8 @@ The following runtime behaviors are important when reasoning about the current s
 3. **Lease-aware recovery**: persisted bindings can re-resolve their own lease by canonical host name, `ssh.host`, or alias instead of blocking reconnects.
 4. **Verified first launch**: `remote-switch`, `remote-doctor`, and the live harness verify the tunnel and remote health before reporting a connection as ready.
 5. **Exclusive-only leases**: host leases are `exclusive` — one workspace per host at a time. The `shared` lease mode is **not implemented**: the lease store tracks a single holder per host, so a second `shared` acquire would silently overwrite the first and its release would become a no-op. Configuring `defaults.leaseMode: "shared"` is therefore rejected at startup with a clear error (and trapped again in the lease manager) instead of failing silently.
+6. **Validate-before-commit stub install**: when the local and remote stub hashes differ, bootstrap uploads the candidate to a temporary path and runs it on the host (`-h`, answered by the Go flag package with usage before any side effect) before moving it into place. A binary the loader rejects (glibc/architecture mismatch) never replaces a working stub; the existing binary is preserved and the failure surfaces the loader output with a static-rebuild hint.
+7. **Per-host known-good stub records**: after a tunnel is verified healthy, the plugin records the running stub's hash plus the host's glibc/arch in a local sidecar (`~/.config/opencode/opencode-remote-hosts.json`), separate from binding state and `opencode.json`. This anchors future bootstraps as a known-good reference and surfaces as `hostStub` in `remote-status` and `remote-doctor` output.
 
 ## Why This Architecture?
 

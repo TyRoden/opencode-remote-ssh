@@ -29,7 +29,7 @@ If you are loading the plugin from a local filesystem path during development, e
 - Provider-based host management
 - Explicit host selection by configured `name`, real `ssh.host`, or friendly `aliases`
 - SSH bootstrap for the remote stub
-- Hash-checked stub installation that reuses the installed binary when it already matches
+- Hash-checked stub installation that reuses the installed binary when it already matches, and validates any new candidate on the host before replacing it
 - Plugin-managed SSH tunneling with tracked local tunnel teardown
 - Collision-aware local tunnel port selection
 - Persisted binding recovery with stale-state cleanup after restarts
@@ -325,11 +325,12 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:39300/global/health
 2. The current build/test flow for this repository uses `CGO_ENABLED=0` when targeting those older hosts.
 3. Some older hosts do not keep a backgrounded process alive reliably with a plain remote `nohup ... &` launch.
 4. `setup-host.sh` now starts the stub in its own session from the Python launcher so older systems are less likely to kill it when the bootstrap SSH process exits.
-5. Plugin bootstrap compares the local and remote stub hashes before upload, so a healthy matching binary is reused instead of overwritten.
+5. Plugin bootstrap compares the local and remote stub hashes before upload, so a healthy matching binary is reused instead of overwritten. When the hashes differ, the candidate is uploaded to a temp path and run on the host (`-h`) to confirm the loader accepts it before it replaces the installed stub; a glibc/architecture mismatch is rejected and the working stub is preserved.
 6. Persisted bindings are recovered through the forwarded health endpoint; bindings that cannot be resolved or reached are removed from local state so they do not block a future connection.
 7. Password-only SSH hosts are supported for bootstrap:
    - if `sshpass` is installed locally, the script can install the generated key automatically
    - otherwise, the script prints exact manual `authorized_keys` setup steps
+8. After a tunnel is verified healthy, the plugin records a per-host known-good stub (hash, glibc, arch) in a local sidecar (`~/.config/opencode/opencode-remote-hosts.json`), separate from binding state and `opencode.json`. It surfaces as `hostStub` in `remote-status` and `remote-doctor` output.
 
 ## Development
 

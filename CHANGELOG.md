@@ -4,6 +4,15 @@ All notable changes to opencode-remote-ssh will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Stub bootstrap no longer overwrites a working remote stub with an incompatible binary. When the local and remote stub hashes differ, the candidate is uploaded to a temporary path and run on the host (`-h`, which the Go flag package answers with usage before any side effect) to confirm the loader accepts it before it is moved into place. A binary built against a newer glibc or a different architecture than the host is rejected, the existing remote stub is preserved, and the error surfaces the loader output with a rebuild hint.
+- `scripts/setup-host.sh` and `scripts/run-local-stub.sh` now build and reference the stub with `CGO_ENABLED=0` (static), so the deployed binary runs on hosts with older glibc instead of failing to start with "version GLIBC_x.xx not found".
+
+### Added
+
+- Per-host known-good stub records: after a tunnel is verified healthy, the plugin records the running stub's hash together with the host's glibc version and architecture in a sidecar state file (`~/.config/opencode/opencode-remote-hosts.json`), separate from binding state and from the user's `opencode.json`. Records are written atomically, malformed state is ignored rather than fatal, and they surface as `hostStub` in `remote-status` and `remote-doctor` output.
+
 ## [1.2.0] - 2026-12-06
 
 ### Security
